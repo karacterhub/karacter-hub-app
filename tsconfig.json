@@ -7,5 +7,4 @@
                   "compilerOptions": {
                       "paths": { "@/*": ["./src/*"] }
                         }
-                        }
 }
