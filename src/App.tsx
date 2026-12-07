@@ -18,6 +18,7 @@ import {
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { Button } from '../@/components/ui/button'
+import AccountButton from './components/AccountButton'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -940,29 +941,32 @@ function App() {
           )}
         </div>
 
-        {activeProject && (
-          <div className="topbar-trailing">
-            <div className="sync-status" role="status">
-              <span className={`status-dot${saveStatus === 'saving' ? ' is-saving' : saveStatus === 'error' ? ' has-error' : ''}`} />
-              <span>
-                {saveStatus === 'saving'
-                  ? 'Saving changes…'
-                  : saveStatus === 'error'
-                    ? 'File system error'
-                    : 'All changes saved'}
-              </span>
-            </div>
-            <Button
-              aria-label="Close project"
-              className="icon-button close-project-button"
-              onClick={() => void closeProject()}
-              size="icon-lg"
-              variant="ghost"
-            >
-              <X aria-hidden="true" />
-            </Button>
-          </div>
-        )}
+        <div className="topbar-trailing">
+          {activeProject && (
+            <>
+              <div className="sync-status" role="status">
+                <span className={`status-dot${saveStatus === 'saving' ? ' is-saving' : saveStatus === 'error' ? ' has-error' : ''}`} />
+                <span>
+                  {saveStatus === 'saving'
+                    ? 'Saving changes…'
+                    : saveStatus === 'error'
+                      ? 'File system error'
+                      : 'All changes saved'}
+                </span>
+              </div>
+              <Button
+                aria-label="Close project"
+                className="icon-button close-project-button"
+                onClick={() => void closeProject()}
+                size="icon-lg"
+                variant="ghost"
+              >
+                <X aria-hidden="true" />
+              </Button>
+            </>
+          )}
+          <AccountButton />
+        </div>
       </header>
 
       {activeProject ? (

@@ -17,6 +17,21 @@ available, with IndexedDB as a fallback. The production PWA service worker
 caches the app shell and bundled assets for offline use after the first visit.
 The terminal is a local shell emulator; it does not run system processes.
 
+## Optional authentication
+
+Authentication is optional and does not gate local projects, the editor,
+terminal, or console. To enable email/password and GitHub sign-in:
+
+1. Copy `.env.example` to `.env.local`.
+2. Set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` from your Supabase
+   project settings. The anon key is intended for client apps; never put a
+   service-role key or other secret in a `VITE_` variable.
+3. Enable Email and GitHub providers in Supabase Auth. For GitHub OAuth, set
+   the Supabase callback URL in your GitHub OAuth app and allow your app's
+   origin in Supabase's redirect URL settings.
+4. Restart `npm run dev`. Without both variables, Karacter Hub remains signed
+   out and works locally without authentication errors.
+
 ## Running JavaScript
 
 Use `run <file.js>` to execute a project JavaScript file in an isolated
