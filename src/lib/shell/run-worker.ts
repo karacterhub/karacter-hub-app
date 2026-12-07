@@ -1,5 +1,6 @@
-import { getQuickJS } from 'quickjs-emscripten'
-import type { QuickJSContext, QuickJSRuntime } from 'quickjs-emscripten'
+import RELEASE_SYNC from '@jitl/quickjs-wasmfile-release-sync'
+import { newQuickJSWASMModuleFromVariant } from 'quickjs-emscripten-core'
+import type { QuickJSContext, QuickJSRuntime } from 'quickjs-emscripten-core'
 
 const memoryLimitBytes = 32 * 1024 * 1024
 const executionLimitMs = 5_000
@@ -18,7 +19,7 @@ type WorkerRequest = RunRequest
 
 let outputBytes = 0
 let outputTruncated = false
-let quickJS: Awaited<ReturnType<typeof getQuickJS>>
+let quickJS: Awaited<ReturnType<typeof newQuickJSWASMModuleFromVariant>>
 
 function emitOutput(level: 'log' | 'info' | 'warn' | 'error', text: string) {
   if (outputTruncated) return
@@ -150,7 +151,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   }
 }
 
-void getQuickJS()
+void newQuickJSWASMModuleFromVariant(RELEASE_SYNC)
   .then((module) => {
     quickJS = module
     self.postMessage({ type: 'ready' })
