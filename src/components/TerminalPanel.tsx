@@ -73,6 +73,9 @@ export default function TerminalPanel({ project }: TerminalPanelProps) {
           stderr: (text) => {
             terminal?.write(`\x1b[31m${normalizeTerminalOutput(text)}\x1b[0m`)
           },
+          reportConsole: (level, message) => {
+            console[level](message)
+          },
           history: historyRef.current,
         }
         contextRef.current = context

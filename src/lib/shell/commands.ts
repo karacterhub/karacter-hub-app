@@ -27,6 +27,7 @@ export type ShellContext = {
   fs: ShellFileSystem
   stdout: (text: string) => void
   stderr: (text: string) => void
+  reportConsole: (level: 'log' | 'info' | 'warn' | 'error', message: string) => void
   history: readonly string[]
 }
 
@@ -106,6 +107,23 @@ register('cat', async (args, context) => {
     context.stdout(contents)
     if (contents && !contents.endsWith('\n')) context.stdout('\n')
   }
+})
+
+register('run', async (args, context) => {
+  if (args.length !== 1) throw new Error('Usage: run <file.js>')
+  const path = resolvePath(context.cwd, args[0])
+  if (!path.toLowerCase().endsWith('.js')) {
+    throw new Error('Only JavaScript (.js) files can be run.')
+  }
+  const entry = await entryAt(context, path)
+  if (!entry || entry.kind !== 'file') {
+    throw new Error(`File not found: ${args[0]}`)
+  }
+
+  const source = await context.fs.readFile(path)
+  context.stdout(`Running ${path} in the QuickJS sandbox...\n`)
+  const { executeJavaScript } = await import('./run')
+  await executeJavaScript(path, source, context)
 })
 
 register('mkdir', async (args, context) => {

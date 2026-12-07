@@ -19,6 +19,10 @@ export default defineConfig({
         background_color: "#0b0b0f",
         theme_color: "#0b0b0f",
       },
+      workbox: {
+        globPatterns: ["**/*.{js,css,html,ico,png,svg,woff2,wasm,webmanifest}"],
+        maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
+      },
     }),
   ],
   resolve: { alias: { "@": sourceDirectory } },
