@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent, TouchEvent } from 'react'
 import {
   ChevronDown,
@@ -44,11 +44,6 @@ import {
   SheetTitle,
   SheetTrigger,
 } from '../@/components/ui/sheet'
-import {
-  Tabs,
-  TabsList,
-  TabsTrigger,
-} from '../@/components/ui/tabs'
 import { createFile, createFolder, listDir, readFile, remove, rename, writeFile } from './lib/fs'
 import { onFileSystemChange } from './lib/fs'
 import type { FileSystemChange, FileSystemEntry } from './lib/fs'
@@ -58,6 +53,7 @@ import TerminalPanel from './components/TerminalPanel'
 import './App.css'
 
 const lastProjectKey = 'karacter-hub.last-project'
+const CodeEditor = lazy(() => import('./components/CodeEditor'))
 
 function formatConsoleValue(value: unknown): string {
   if (value instanceof Error) return value.stack ?? `${value.name}: ${value.message}`
@@ -81,10 +77,14 @@ function iconForFile(name: string): LucideIcon {
 }
 
 function languageForFile(name: string): string {
-  if (/\.(tsx?|jsx?)$/i.test(name)) return 'TypeScript'
-  if (name.endsWith('.css')) return 'CSS'
-  if (name.endsWith('.json')) return 'JSON'
-  if (name.endsWith('.md')) return 'Markdown'
+  const extension = name.slice(name.lastIndexOf('.') + 1).toLowerCase()
+  if (['ts', 'tsx'].includes(extension)) return 'TypeScript'
+  if (['js', 'jsx', 'mjs', 'cjs'].includes(extension)) return 'JavaScript'
+  if (['html', 'htm'].includes(extension)) return 'HTML'
+  if (extension === 'css') return 'CSS'
+  if (extension === 'json') return 'JSON'
+  if (['md', 'markdown'].includes(extension)) return 'Markdown'
+  if (extension === 'py') return 'Python'
   return 'Plain Text'
 }
 
@@ -238,7 +238,9 @@ function App() {
   const [activeFile, setActiveFile] = useState('')
   const [openFiles, setOpenFiles] = useState<string[]>([])
   const [savingFiles, setSavingFiles] = useState<Set<string>>(new Set())
-  const [editorContent, setEditorContent] = useState('')
+  const [fileContents, setFileContents] = useState<Record<string, string>>({})
+  const [externalChanges, setExternalChanges] = useState<Set<string>>(new Set())
+  const [cursorPosition, setCursorPosition] = useState({ line: 1, column: 1 })
   const [treeEntries, setTreeEntries] = useState<Record<string, FileSystemEntry[]>>({})
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(new Set())
   const [terminalOpen, setTerminalOpen] = useState(true)
@@ -259,11 +261,95 @@ function App() {
   const [dialogError, setDialogError] = useState('')
   const pendingWrites = useRef<Promise<void>>(Promise.resolve())
   const saveVersions = useRef(new Map<string, number>())
+  const saveTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>())
+  const pendingSaveContents = useRef(new Map<string, { contents: string; version: number }>())
+  const fileContentsRef = useRef(fileContents)
+  const savingFilesRef = useRef(savingFiles)
+  const externalChangesRef = useRef(externalChanges)
   const activeFileRef = useRef(activeFile)
-  const editorContentRef = useRef(editorContent)
+  const openRequest = useRef(0)
   const openFilesRef = useRef(openFiles)
   const expandedFoldersRef = useRef(expandedFolders)
   const consoleEntryId = useRef(0)
+
+  function updateFileContent(path: string, contents: string) {
+    const next = { ...fileContentsRef.current, [path]: contents }
+    fileContentsRef.current = next
+    setFileContents(next)
+  }
+
+  function setFileSaving(path: string, saving: boolean) {
+    const next = new Set(savingFilesRef.current)
+    if (saving) next.add(path)
+    else next.delete(path)
+    savingFilesRef.current = next
+    setSavingFiles(next)
+  }
+
+  function setFileExternalChange(path: string, changed: boolean) {
+    const next = new Set(externalChangesRef.current)
+    if (changed) next.add(path)
+    else next.delete(path)
+    externalChangesRef.current = next
+    setExternalChanges(next)
+  }
+
+  const enqueueSave = useCallback((path: string, contents: string, version: number) => {
+    pendingWrites.current = pendingWrites.current
+      .then(() => writeFile(path, contents, 'editor'))
+      .then(() => {
+        if (saveVersions.current.get(path) !== version) return
+        saveVersions.current.delete(path)
+        setFileSaving(path, false)
+        setFileExternalChange(path, false)
+        if (activeFileRef.current === path) {
+          setSaveStatus('saved')
+          setFileError('')
+        }
+      })
+      .catch((error: unknown) => {
+        if (saveVersions.current.get(path) !== version) return
+        saveVersions.current.delete(path)
+        setFileSaving(path, false)
+        setFileError(errorMessage(error))
+        if (activeFileRef.current === path) setSaveStatus('error')
+      })
+  }, [])
+
+  function scheduleSave(path: string, contents: string) {
+    updateFileContent(path, contents)
+    const version = (saveVersions.current.get(path) ?? 0) + 1
+    saveVersions.current.set(path, version)
+    pendingSaveContents.current.set(path, { contents, version })
+    setFileSaving(path, true)
+    if (activeFileRef.current === path) setSaveStatus('saving')
+
+    const currentTimer = saveTimers.current.get(path)
+    if (currentTimer) clearTimeout(currentTimer)
+    saveTimers.current.set(path, setTimeout(() => {
+      saveTimers.current.delete(path)
+      const pending = pendingSaveContents.current.get(path)
+      if (!pending || pending.version !== version) return
+      pendingSaveContents.current.delete(path)
+      enqueueSave(path, pending.contents, pending.version)
+    }, 350))
+  }
+
+  async function flushPendingSaves() {
+    for (const [path, pending] of pendingSaveContents.current) {
+      const timer = saveTimers.current.get(path)
+      if (timer) clearTimeout(timer)
+      saveTimers.current.delete(path)
+      pendingSaveContents.current.delete(path)
+      enqueueSave(path, pending.contents, pending.version)
+    }
+
+    let writes: Promise<void>
+    do {
+      writes = pendingWrites.current
+      await writes
+    } while (writes !== pendingWrites.current)
+  }
 
   useEffect(() => {
     const append = (level: ConsoleLevel, message: string) => {
@@ -381,6 +467,36 @@ function App() {
         const nextOpenFiles = openFilesRef.current.map(remap)
         openFilesRef.current = nextOpenFiles
         setOpenFiles(nextOpenFiles)
+        const nextContents = Object.fromEntries(
+          Object.entries(fileContentsRef.current).map(([path, contents]) => [remap(path), contents]),
+        )
+        fileContentsRef.current = nextContents
+        setFileContents(nextContents)
+        const nextSavingFiles = new Set([...savingFilesRef.current].map(remap))
+        savingFilesRef.current = nextSavingFiles
+        setSavingFiles(nextSavingFiles)
+        const nextExternalChanges = new Set([...externalChangesRef.current].map(remap))
+        externalChangesRef.current = nextExternalChanges
+        setExternalChanges(nextExternalChanges)
+        for (const [path, pending] of [...pendingSaveContents.current]) {
+          if (!isWithinChangedPath(path, previousPath)) continue
+          const nextPath = remap(path)
+          const timer = saveTimers.current.get(path)
+          if (timer) clearTimeout(timer)
+          saveTimers.current.delete(path)
+          pendingSaveContents.current.delete(path)
+          pendingSaveContents.current.set(nextPath, pending)
+          saveTimers.current.set(nextPath, setTimeout(() => {
+            saveTimers.current.delete(nextPath)
+            const current = pendingSaveContents.current.get(nextPath)
+            if (!current || current.version !== pending.version) return
+            pendingSaveContents.current.delete(nextPath)
+            enqueueSave(nextPath, current.contents, current.version)
+          }, 350))
+          const version = saveVersions.current.get(path)
+          saveVersions.current.delete(path)
+          if (version !== undefined) saveVersions.current.set(nextPath, version)
+        }
         if (isWithinChangedPath(activeFileRef.current, previousPath)) {
           const nextActiveFile = remap(activeFileRef.current)
           activeFileRef.current = nextActiveFile
@@ -393,28 +509,48 @@ function App() {
         const remainingFiles = openFilesRef.current.filter(
           (path) => !isWithinChangedPath(path, change.path),
         )
+        const removedFiles = Object.keys(fileContentsRef.current)
+          .filter((path) => isWithinChangedPath(path, change.path))
+        for (const path of removedFiles) {
+          const timer = saveTimers.current.get(path)
+          if (timer) clearTimeout(timer)
+          saveTimers.current.delete(path)
+          pendingSaveContents.current.delete(path)
+          saveVersions.current.delete(path)
+        }
+        const nextContents = Object.fromEntries(
+          Object.entries(fileContentsRef.current)
+            .filter(([path]) => !isWithinChangedPath(path, change.path)),
+        )
+        fileContentsRef.current = nextContents
+        setFileContents(nextContents)
+        for (const path of removedFiles) {
+          setFileSaving(path, false)
+          setFileExternalChange(path, false)
+        }
         openFilesRef.current = remainingFiles
         setOpenFiles(remainingFiles)
         if (isWithinChangedPath(activeFileRef.current, change.path)) {
+          openRequest.current += 1
           const nextActiveFile = remainingFiles.at(-1) ?? ''
           activeFileRef.current = nextActiveFile
           setActiveFile(nextActiveFile)
           if (nextActiveFile) {
-            void readFile(nextActiveFile)
-              .then((contents) => {
-                if (activeFileRef.current !== nextActiveFile) return
-                editorContentRef.current = contents
-                setEditorContent(contents)
-              })
-              .catch((error: unknown) => {
-                if (activeFileRef.current === nextActiveFile) {
-                  setEditorContent('')
-                  setFileError(errorMessage(error))
-                }
-              })
+            const cachedContents = fileContentsRef.current[nextActiveFile]
+            if (cachedContents !== undefined) {
+              setSaveStatus(savingFilesRef.current.has(nextActiveFile) ? 'saving' : 'saved')
+            } else {
+              void readFile(nextActiveFile)
+                .then((contents) => {
+                  if (activeFileRef.current !== nextActiveFile) return
+                  updateFileContent(nextActiveFile, contents)
+                })
+                .catch((error: unknown) => {
+                  if (activeFileRef.current === nextActiveFile) setFileError(errorMessage(error))
+                })
+            }
           } else {
-            editorContentRef.current = ''
-            setEditorContent('')
+            setSaveStatus('saved')
           }
         }
         nextExpanded = new Set(
@@ -424,14 +560,26 @@ function App() {
         setExpandedFolders(nextExpanded)
       }
 
-      if (change.type === 'write' && change.origin === 'shell' && activeFileRef.current === change.path) {
-        void readFile(change.path)
-          .then((contents) => {
-            if (activeFileRef.current !== change.path) return
-            editorContentRef.current = contents
-            setEditorContent(contents)
-          })
-          .catch((error: unknown) => setFileError(errorMessage(error)))
+      if (
+        change.type === 'write' &&
+        change.origin === 'shell' &&
+        openFilesRef.current.includes(change.path)
+      ) {
+        if (savingFilesRef.current.has(change.path)) {
+          setFileExternalChange(change.path, true)
+        } else {
+          void readFile(change.path)
+            .then((contents) => {
+              if (!openFilesRef.current.includes(change.path)) return
+              if (savingFilesRef.current.has(change.path)) {
+                setFileExternalChange(change.path, true)
+                return
+              }
+              updateFileContent(change.path, contents)
+              setFileExternalChange(change.path, false)
+            })
+            .catch((error: unknown) => setFileError(errorMessage(error)))
+        }
       }
 
       if (refreshTimer) clearTimeout(refreshTimer)
@@ -456,11 +604,12 @@ function App() {
       unsubscribe()
       if (refreshTimer) clearTimeout(refreshTimer)
     }
-  }, [activeProject])
+  }, [activeProject, enqueueSave])
 
   async function openProject(name: string) {
     try {
       const entries = await listDir(name)
+      openRequest.current += 1
       localStorage.setItem(lastProjectKey, name)
       setProjects((current) => current.some((project) => project.name === name)
         ? current
@@ -469,11 +618,17 @@ function App() {
       setActiveProject(name)
       setTreeEntries({ [name]: entries })
       setExpandedFolders(new Set())
+      openFilesRef.current = []
       setOpenFiles([])
+      fileContentsRef.current = {}
+      setFileContents({})
+      savingFilesRef.current = new Set()
+      setSavingFiles(savingFilesRef.current)
+      externalChangesRef.current = new Set()
+      setExternalChanges(externalChangesRef.current)
       setActiveFile('')
-      setEditorContent('')
       activeFileRef.current = ''
-      editorContentRef.current = ''
+      setCursorPosition({ line: 1, column: 1 })
       setSaveStatus('saved')
       setFileError('')
       setDialogMode(null)
@@ -489,11 +644,7 @@ function App() {
   }
 
   async function waitForPendingWrites() {
-    let writes: Promise<void>
-    do {
-      writes = pendingWrites.current
-      await writes
-    } while (writes !== pendingWrites.current)
+    await flushPendingSaves()
   }
 
   async function refreshProjectTree() {
@@ -553,19 +704,6 @@ function App() {
     try {
       await waitForPendingWrites()
       await remove(targetEntry.path)
-      const isWithinTarget = (path: string) => path === targetEntry.path || path.startsWith(`${targetEntry.path}/`)
-      const remainingFiles = openFiles.filter((path) => !isWithinTarget(path))
-      const activeWasDeleted = isWithinTarget(activeFile)
-      setOpenFiles(remainingFiles)
-      if (activeWasDeleted) {
-        const nextActiveFile = remainingFiles.at(-1) ?? ''
-        const contents = nextActiveFile ? await readFile(nextActiveFile) : ''
-        setActiveFile(nextActiveFile)
-        activeFileRef.current = nextActiveFile
-        setEditorContent(contents)
-        editorContentRef.current = contents
-        setSaveStatus('saved')
-      }
       await refreshProjectTree()
       setTargetEntry(null)
       setDialogMode(null)
@@ -631,18 +769,21 @@ function App() {
   }
 
   async function closeProject() {
-    let writes: Promise<void>
-    do {
-      writes = pendingWrites.current
-      await writes
-    } while (writes !== pendingWrites.current)
+    await flushPendingSaves()
+    openRequest.current += 1
     localStorage.removeItem(lastProjectKey)
     setActiveProject('')
+    openFilesRef.current = []
     setOpenFiles([])
+    fileContentsRef.current = {}
+    setFileContents({})
+    savingFilesRef.current = new Set()
+    setSavingFiles(savingFilesRef.current)
+    externalChangesRef.current = new Set()
+    setExternalChanges(externalChangesRef.current)
     setActiveFile('')
-    setEditorContent('')
     activeFileRef.current = ''
-    editorContentRef.current = ''
+    setCursorPosition({ line: 1, column: 1 })
     setTreeEntries({})
     setExpandedFolders(new Set())
     setDrawerOpen(false)
@@ -651,19 +792,21 @@ function App() {
   }
 
   async function openFile(path: string) {
+    const request = ++openRequest.current
     try {
-      let writes: Promise<void>
-      do {
-        writes = pendingWrites.current
-        await writes
-      } while (writes !== pendingWrites.current)
-      const contents = await readFile(path)
+      const cachedContents = fileContentsRef.current[path]
+      const contents = cachedContents ?? await readFile(path)
+      if (request !== openRequest.current) return
+      if (cachedContents === undefined) updateFileContent(path, contents)
       activeFileRef.current = path
-      editorContentRef.current = contents
-      setOpenFiles((current) => current.includes(path) ? current : [...current, path])
+      const nextOpenFiles = openFilesRef.current.includes(path)
+        ? openFilesRef.current
+        : [...openFilesRef.current, path]
+      openFilesRef.current = nextOpenFiles
+      setOpenFiles(nextOpenFiles)
       setActiveFile(path)
-      setEditorContent(contents)
-      setSaveStatus('saved')
+      setSaveStatus(savingFilesRef.current.has(path) ? 'saving' : 'saved')
+      setCursorPosition({ line: 1, column: 1 })
       setFileError('')
       setDrawerOpen(false)
     } catch (error) {
@@ -690,44 +833,25 @@ function App() {
     })
   }
 
-  function editFile(contents: string) {
-    const path = activeFile
-    editorContentRef.current = contents
-    setEditorContent(contents)
-    if (!path) return
-    const version = (saveVersions.current.get(path) ?? 0) + 1
-    saveVersions.current.set(path, version)
-    setSavingFiles((current) => new Set(current).add(path))
-    setSaveStatus('saving')
-    pendingWrites.current = pendingWrites.current
-      .then(() => writeFile(path, contents, 'editor'))
-      .then(() => {
-        if (saveVersions.current.get(path) !== version) return
-        saveVersions.current.delete(path)
-        if (activeFileRef.current === path && editorContentRef.current === contents) {
-          setSaveStatus('saved')
-          setFileError('')
-        }
-        setSavingFiles((current) => {
-          const next = new Set(current)
-          next.delete(path)
-          return next
-        })
-      })
-      .catch((error: unknown) => {
-        if (saveVersions.current.get(path) !== version) return
-        saveVersions.current.delete(path)
-        setFileError(errorMessage(error))
-        setSaveStatus('error')
-        setSavingFiles((current) => {
-          const next = new Set(current)
-          next.delete(path)
-          return next
-        })
-      })
+  function closeFile(path: string) {
+    const currentFiles = openFilesRef.current
+    const index = currentFiles.indexOf(path)
+    if (index < 0) return
+    const nextFiles = currentFiles.filter((file) => file !== path)
+    openFilesRef.current = nextFiles
+    setOpenFiles(nextFiles)
+    if (activeFileRef.current !== path) return
+
+    openRequest.current += 1
+    const nextActiveFile = nextFiles[Math.max(0, index - 1)] ?? ''
+    activeFileRef.current = nextActiveFile
+    setActiveFile(nextActiveFile)
+    setCursorPosition({ line: 1, column: 1 })
+    setSaveStatus(nextActiveFile && savingFilesRef.current.has(nextActiveFile) ? 'saving' : 'saved')
   }
 
   const currentFileName = activeFile ? fileName(activeFile) : ''
+  const activeFileContents = fileContents[activeFile] ?? ''
   const currentDirectory = activeFile.includes('/')
     ? activeFile.slice(0, activeFile.lastIndexOf('/')).split('/').slice(1)
     : []
@@ -846,31 +970,51 @@ function App() {
           <main className="workspace">
             <section className="editor-panel" aria-label="Code editor">
               <div className="editor-toolbar">
-                <Tabs
-                  className="editor-tabs"
-                  onValueChange={(path) => void openFile(path)}
-                  value={activeFile}
-                >
-                  <TabsList aria-label="Open files" className="editor-tab-list" variant="line">
+                <div className="editor-tabs">
+                  <div aria-label="Open files" className="editor-tab-list" role="tablist">
                     {openFiles.map((path) => {
                       const name = fileName(path)
                       const Icon = iconForFile(name)
                       return (
-                        <TabsTrigger
-                          className="editor-tab"
-                          key={path}
-                          value={path}
-                        >
-                          <Icon aria-hidden="true" />
-                          <span>{name}</span>
-                          {savingFiles.has(path) && (
-                            <span className="tab-unsaved" aria-label="Saving" />
-                          )}
-                        </TabsTrigger>
+                        <div className="editor-tab-item" key={path} role="presentation">
+                          <button
+                            aria-selected={path === activeFile}
+                            className="editor-tab"
+                            onClick={() => void openFile(path)}
+                            onKeyDown={(event) => {
+                              if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+                              event.preventDefault()
+                              const direction = event.key === 'ArrowRight' ? 1 : -1
+                              const nextIndex = (openFiles.indexOf(path) + direction + openFiles.length) % openFiles.length
+                              const nextPath = openFiles[nextIndex]
+                              const tab = event.currentTarget
+                                .closest('[role="tablist"]')
+                                ?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[nextIndex]
+                              tab?.focus()
+                              if (nextPath) void openFile(nextPath)
+                            }}
+                            role="tab"
+                            type="button"
+                          >
+                            <Icon aria-hidden="true" />
+                            <span>{name}</span>
+                            {savingFiles.has(path) && (
+                              <span className="tab-unsaved" aria-label="Saving" />
+                            )}
+                          </button>
+                          <button
+                            aria-label={`Close ${name}`}
+                            className="editor-tab-close"
+                            onClick={() => closeFile(path)}
+                            type="button"
+                          >
+                            <X aria-hidden="true" />
+                          </button>
+                        </div>
                       )
                     })}
-                  </TabsList>
-                </Tabs>
+                  </div>
+                </div>
                 <Button
                   aria-label="Create file"
                   className="icon-button new-tab-button"
@@ -898,20 +1042,20 @@ function App() {
               </div>
 
               <div className="editor-canvas">
-                <div className="code-gutter" aria-hidden="true">
-                  {editorContent.split('\n').map((_, index) => (
-                    <span key={index}>{index + 1}</span>
-                  ))}
-                </div>
-                <textarea
-                  aria-label={currentFileName ? `Editor for ${currentFileName}` : 'File editor'}
-                  className="code-editor"
-                  disabled={!activeFile}
-                  onChange={(event) => editFile(event.target.value)}
-                  spellCheck={false}
-                  value={editorContent}
-                />
-                {!activeFile && <div className="editor-empty-hint">Create or open a file from the explorer.</div>}
+                {activeFile ? (
+                  <Suspense fallback={<div className="editor-loading">Loading editor…</div>}>
+                    <CodeEditor
+                      key={activeFile}
+                      onChange={(path, contents) => scheduleSave(path, contents)}
+                      onCursorChange={(line, column) => setCursorPosition({ line, column })}
+                      path={activeFile}
+                      value={activeFileContents}
+                      warning={externalChanges.has(activeFile)}
+                    />
+                  </Suspense>
+                ) : (
+                  <div className="editor-empty-hint">Create or open a file from the explorer.</div>
+                )}
               </div>
             </section>
 
@@ -976,6 +1120,9 @@ function App() {
 
           <footer className="statusbar">
             <div className="statusbar-right">
+              {activeFile && (
+                <span>Ln {cursorPosition.line}, Col {cursorPosition.column}</span>
+              )}
               {currentFileName && <span>{languageForFile(currentFileName)}</span>}
               <Button
                 aria-label={terminalOpen ? 'Collapse terminal' : 'Expand terminal'}
