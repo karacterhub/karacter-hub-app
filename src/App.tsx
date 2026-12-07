@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, TouchEvent } from 'react'
 import {
-  Check,
   ChevronDown,
   ChevronRight,
   FileCode2,
@@ -9,11 +8,9 @@ import {
   FilePlus2,
   FileText,
   Folder,
-  GitBranch,
   PanelLeft,
   Pencil,
   Plus,
-  Settings2,
   Terminal,
   AlertCircle,
   Trash2,
@@ -240,6 +237,7 @@ function App() {
   const [isInitializing, setIsInitializing] = useState(true)
   const [activeFile, setActiveFile] = useState('')
   const [openFiles, setOpenFiles] = useState<string[]>([])
+  const [savingFiles, setSavingFiles] = useState<Set<string>>(new Set())
   const [editorContent, setEditorContent] = useState('')
   const [treeEntries, setTreeEntries] = useState<Record<string, FileSystemEntry[]>>({})
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(new Set())
@@ -260,6 +258,7 @@ function App() {
   const [contextMenu, setContextMenu] = useState<{ entry: FileSystemEntry; x: number; y: number } | null>(null)
   const [dialogError, setDialogError] = useState('')
   const pendingWrites = useRef<Promise<void>>(Promise.resolve())
+  const saveVersions = useRef(new Map<string, number>())
   const activeFileRef = useRef(activeFile)
   const editorContentRef = useRef(editorContent)
   const openFilesRef = useRef(openFiles)
@@ -696,18 +695,35 @@ function App() {
     editorContentRef.current = contents
     setEditorContent(contents)
     if (!path) return
+    const version = (saveVersions.current.get(path) ?? 0) + 1
+    saveVersions.current.set(path, version)
+    setSavingFiles((current) => new Set(current).add(path))
     setSaveStatus('saving')
     pendingWrites.current = pendingWrites.current
       .then(() => writeFile(path, contents, 'editor'))
       .then(() => {
+        if (saveVersions.current.get(path) !== version) return
+        saveVersions.current.delete(path)
         if (activeFileRef.current === path && editorContentRef.current === contents) {
           setSaveStatus('saved')
           setFileError('')
         }
+        setSavingFiles((current) => {
+          const next = new Set(current)
+          next.delete(path)
+          return next
+        })
       })
       .catch((error: unknown) => {
+        if (saveVersions.current.get(path) !== version) return
+        saveVersions.current.delete(path)
         setFileError(errorMessage(error))
         setSaveStatus('error')
+        setSavingFiles((current) => {
+          const next = new Set(current)
+          next.delete(path)
+          return next
+        })
       })
   }
 
@@ -784,10 +800,6 @@ function App() {
                   ))}
                   {fileError && <p className="file-error" role="alert">{fileError}</p>}
                 </div>
-                <div className="drawer-footer">
-                  <Settings2 aria-hidden="true" />
-                  <span>Workspace settings</span>
-                </div>
               </SheetContent>
             </Sheet>
           )}
@@ -799,10 +811,7 @@ function App() {
           {activeProject && (
             <>
               <span className="topbar-divider" aria-hidden="true" />
-              <span className="project-switcher">
-                <span>{activeProject}</span>
-                <ChevronDown aria-hidden="true" />
-              </span>
+              <span className="project-name">{activeProject}</span>
             </>
           )}
         </div>
@@ -854,8 +863,8 @@ function App() {
                         >
                           <Icon aria-hidden="true" />
                           <span>{name}</span>
-                          {path === activeFile && (
-                            <span className="tab-unsaved" aria-label="Saved" />
+                          {savingFiles.has(path) && (
+                            <span className="tab-unsaved" aria-label="Saving" />
                           )}
                         </TabsTrigger>
                       )
@@ -966,14 +975,8 @@ function App() {
           </main>
 
           <footer className="statusbar">
-            <div className="statusbar-left">
-              <span className="status-item"><GitBranch aria-hidden="true" /> main</span>
-              <span className="status-item status-changes"><Check aria-hidden="true" /> 0 changes</span>
-            </div>
             <div className="statusbar-right">
-              <span>Ln 1, Col 1</span>
-              <span className="statusbar-divider" />
-              <span>{currentFileName ? languageForFile(currentFileName) : 'UTF-8'}</span>
+              {currentFileName && <span>{languageForFile(currentFileName)}</span>}
               <Button
                 aria-label={terminalOpen ? 'Collapse terminal' : 'Expand terminal'}
                 className="status-terminal-toggle"

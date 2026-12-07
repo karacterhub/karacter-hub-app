@@ -22,6 +22,8 @@ type Backend =
   | { kind: 'opfs'; root: FileSystemDirectoryHandle }
   | { kind: 'indexeddb'; database: IDBDatabase }
 
+class FileSystemConflictError extends Error {}
+
 const databaseName = 'karacter-hub-filesystem'
 const objectStoreName = 'entries'
 let backendPromise: Promise<Backend> | undefined
@@ -59,12 +61,64 @@ function getIndexedDb(): Promise<IDBDatabase> {
   })
 }
 
+async function openIndexedDbBackend(): Promise<Backend> {
+  return { kind: 'indexeddb', database: await getIndexedDb() }
+}
+
+async function migrateOpfsToIndexedDb(
+  root: FileSystemDirectoryHandle,
+  database: IDBDatabase,
+): Promise<void> {
+  async function copyDirectory(directory: FileSystemDirectoryHandle, parent: string): Promise<void> {
+    for await (const [name, handle] of directory.entries()) {
+      const path = parent ? `${parent}/${name}` : name
+      if (handle.kind === 'directory') {
+        await requestResult(indexedTransaction(database, 'readwrite').put({ path, kind: 'directory' }))
+        await copyDirectory(handle, path)
+      } else {
+        const contents = await (await handle.getFile()).text()
+        await requestResult(indexedTransaction(database, 'readwrite').put({
+          path,
+          kind: 'file',
+          contents,
+        }))
+      }
+    }
+  }
+
+  await copyDirectory(root, '')
+}
+
+let fallbackPromise: Promise<Backend> | undefined
+
+function fallbackToIndexedDb(error: unknown, root?: FileSystemDirectoryHandle): Promise<Backend> {
+  if (!fallbackPromise) {
+    console.warn('OPFS failed; falling back to IndexedDB.', error)
+    const pendingFallback = (async () => {
+      const backend = await openIndexedDbBackend()
+      if (backend.kind !== 'indexeddb') throw new Error('IndexedDB fallback was not available.')
+      if (root) await migrateOpfsToIndexedDb(root, backend.database)
+      return backend
+    })()
+    fallbackPromise = pendingFallback
+    void pendingFallback.catch(() => {
+      if (fallbackPromise === pendingFallback) fallbackPromise = undefined
+    })
+  }
+  backendPromise = fallbackPromise
+  return fallbackPromise
+}
+
 function getBackend(): Promise<Backend> {
   backendPromise ??= (async () => {
     if (typeof navigator !== 'undefined' && navigator.storage?.getDirectory) {
-      return { kind: 'opfs', root: await navigator.storage.getDirectory() }
+      try {
+        return { kind: 'opfs', root: await navigator.storage.getDirectory() }
+      } catch (error) {
+        return fallbackToIndexedDb(error)
+      }
     }
-    return { kind: 'indexeddb', database: await getIndexedDb() }
+    return openIndexedDbBackend()
   })()
   return backendPromise
 }
@@ -81,6 +135,24 @@ function indexedTransaction(
   mode: IDBTransactionMode,
 ): IDBObjectStore {
   return database.transaction(objectStoreName, mode).objectStore(objectStoreName)
+}
+
+async function runWithOpfsFallback<T>(
+  backend: Backend,
+  operation: (root: FileSystemDirectoryHandle) => Promise<T>,
+  indexedOperation: (database: IDBDatabase, isFallback: boolean) => Promise<T>,
+): Promise<T> {
+  if (backend.kind === 'indexeddb') return indexedOperation(backend.database, false)
+  try {
+    return await operation(backend.root)
+  } catch (error) {
+    if (error instanceof FileSystemConflictError) throw error
+    const fallback = await fallbackToIndexedDb(error, backend.root)
+    if (fallback.kind !== 'indexeddb') {
+      throw new Error('IndexedDB fallback was not available.', { cause: error })
+    }
+    return indexedOperation(fallback.database, true)
+  }
 }
 
 async function getIndexedEntry(
@@ -231,21 +303,23 @@ export async function writeFile(
   if (!normalizedPath) throw new Error('A file path is required.')
   const backend = await getBackend()
 
-  if (backend.kind === 'opfs') {
-    const { directory, name } = await getOpfsParent(backend.root, normalizedPath, true)
-    const file = await directory.getFileHandle(name, { create: true })
-    const writable = await file.createWritable()
-    await writable.write(contents)
-    await writable.close()
-    emitChange({ type: 'write', path: normalizedPath, origin })
-    return
-  }
-
-  await ensureIndexedFolders(backend.database, parentPath(normalizedPath))
-  const existing = await getIndexedEntry(backend.database, normalizedPath)
-  if (existing?.kind === 'directory') throw new Error(`"${normalizedPath}" is a folder.`)
-  const entry: IndexedEntry = { path: normalizedPath, kind: 'file', contents }
-  await requestResult(indexedTransaction(backend.database, 'readwrite').put(entry))
+  await runWithOpfsFallback(
+    backend,
+    async (root) => {
+      const { directory, name } = await getOpfsParent(root, normalizedPath, true)
+      const file = await directory.getFileHandle(name, { create: true })
+      const writable = await file.createWritable()
+      await writable.write(contents)
+      await writable.close()
+    },
+    async (database) => {
+      await ensureIndexedFolders(database, parentPath(normalizedPath))
+      const existing = await getIndexedEntry(database, normalizedPath)
+      if (existing?.kind === 'directory') throw new Error(`"${normalizedPath}" is a folder.`)
+      const entry: IndexedEntry = { path: normalizedPath, kind: 'file', contents }
+      await requestResult(indexedTransaction(database, 'readwrite').put(entry))
+    },
+  )
   emitChange({ type: 'write', path: normalizedPath, origin })
 }
 
@@ -259,30 +333,30 @@ export async function createFile(
   if (!normalizedPath) throw new Error('A file path is required.')
   const backend = await getBackend()
 
-  if (backend.kind === 'opfs') {
-    const { directory, name } = await getOpfsParent(backend.root, normalizedPath, true)
-    if (await opfsEntryExists(directory, name)) {
-      throw new Error(`A file or folder already exists at "${normalizedPath}".`)
-    }
-    const file = await directory.getFileHandle(name, { create: true })
-    const writable = await file.createWritable()
-    await writable.write(contents)
-    await writable.close()
-    if (notify) emitChange({ type: 'create', path: normalizedPath, origin })
-    return
-  }
-
-  await ensureIndexedFolders(backend.database, parentPath(normalizedPath))
-  const entry: IndexedEntry = { path: normalizedPath, kind: 'file', contents }
-  try {
-    await requestResult(indexedTransaction(backend.database, 'readwrite').add(entry))
-    if (notify) emitChange({ type: 'create', path: normalizedPath, origin })
-  } catch (error) {
-    if (error instanceof DOMException && error.name === 'ConstraintError') {
-      throw new Error(`A file or folder already exists at "${normalizedPath}".`, { cause: error })
-    }
-    throw error
-  }
+  await runWithOpfsFallback(
+    backend,
+    async (root) => {
+      const { directory, name } = await getOpfsParent(root, normalizedPath, true)
+      if (await opfsEntryExists(directory, name)) {
+        throw new FileSystemConflictError(`A file or folder already exists at "${normalizedPath}".`)
+      }
+      const file = await directory.getFileHandle(name, { create: true })
+      const writable = await file.createWritable()
+      await writable.write(contents)
+      await writable.close()
+    },
+    async (database, isFallback) => {
+      await ensureIndexedFolders(database, parentPath(normalizedPath))
+      const existing = await getIndexedEntry(database, normalizedPath)
+      if (existing && !(isFallback && existing.kind === 'file')) {
+        throw new Error(`A file or folder already exists at "${normalizedPath}".`)
+      }
+      const entry: IndexedEntry = { path: normalizedPath, kind: 'file', contents }
+      const store = indexedTransaction(database, 'readwrite')
+      await requestResult(existing ? store.put(entry) : store.add(entry))
+    },
+  )
+  if (notify) emitChange({ type: 'create', path: normalizedPath, origin })
 }
 
 export async function createFolder(
@@ -294,25 +368,30 @@ export async function createFolder(
   if (!normalizedPath) throw new Error('A folder path is required.')
   const backend = await getBackend()
 
-  if (backend.kind === 'opfs') {
-    const { directory, name } = await getOpfsParent(backend.root, normalizedPath, true)
-    if (await opfsEntryExists(directory, name)) {
-      throw new Error(`A file or folder already exists at "${normalizedPath}".`)
-    }
-    await directory.getDirectoryHandle(name, { create: true })
-    if (notify) emitChange({ type: 'create', path: normalizedPath, origin })
-    return
-  }
-
-  await ensureIndexedFolders(backend.database, parentPath(normalizedPath))
-  if (await getIndexedEntry(backend.database, normalizedPath)) {
-    throw new Error(`A file or folder already exists at "${normalizedPath}".`)
-  }
-  await requestResult(
-    indexedTransaction(backend.database, 'readwrite').add({
-      path: normalizedPath,
-      kind: 'directory',
-    }),
+  await runWithOpfsFallback(
+    backend,
+    async (root) => {
+      const { directory, name } = await getOpfsParent(root, normalizedPath, true)
+      if (await opfsEntryExists(directory, name)) {
+        throw new FileSystemConflictError(`A file or folder already exists at "${normalizedPath}".`)
+      }
+      await directory.getDirectoryHandle(name, { create: true })
+    },
+    async (database, isFallback) => {
+      await ensureIndexedFolders(database, parentPath(normalizedPath))
+      const existing = await getIndexedEntry(database, normalizedPath)
+      if (existing && !(isFallback && existing.kind === 'directory')) {
+        throw new Error(`A file or folder already exists at "${normalizedPath}".`)
+      }
+      if (!existing) {
+        await requestResult(
+          indexedTransaction(database, 'readwrite').add({
+            path: normalizedPath,
+            kind: 'directory',
+          }),
+        )
+      }
+    },
   )
   if (notify) emitChange({ type: 'create', path: normalizedPath, origin })
 }
@@ -346,31 +425,81 @@ export async function remove(
   if (notify) emitChange({ type: 'remove', path: normalizedPath, origin })
 }
 
-async function renamePath(source: string, destination: string): Promise<void> {
-  if (!source || !destination) throw new Error('File and folder paths cannot be empty.')
-  if (source === destination) return
-  if (destination.startsWith(`${source}/`)) {
-    throw new Error('A folder cannot be moved inside itself.')
+async function copyEntryTree(source: string, destination: string): Promise<void> {
+  const entry = await entryAtPath(source)
+  if (!entry) throw new Error(`File or folder not found: ${source}`)
+  if (entry.kind === 'file') {
+    await createFile(destination, await readFile(source), 'api', false)
+    return
   }
 
-  const parentEntries = await listDir(parentPath(destination))
-  if (parentEntries.some((entry) => entry.name === baseName(destination))) {
-    throw new Error(`A file or folder already exists at "${destination}".`)
+  await createFolder(destination, 'api', false)
+  for (const child of await listDir(source)) {
+    await copyEntryTree(child.path, `${destination}/${child.name}`)
   }
+}
 
-  const sourceEntries = await listDir(parentPath(source))
-  const sourceEntry = sourceEntries.find((entry) => entry.name === baseName(source))
-  if (!sourceEntry) throw new Error(`File or folder not found: ${source}`)
+async function entryAtPath(path: string): Promise<FileSystemEntry | undefined> {
+  const entries = await listDir(parentPath(path))
+  return entries.find((entry) => entry.name === baseName(path))
+}
+
+async function verifyEntryTree(source: string, destination: string): Promise<void> {
+  const [sourceEntry, destinationEntry] = await Promise.all([
+    entryAtPath(source),
+    entryAtPath(destination),
+  ])
+  if (!sourceEntry || !destinationEntry || sourceEntry.kind !== destinationEntry.kind) {
+    throw new Error(`Copy verification failed for "${source}".`)
+  }
 
   if (sourceEntry.kind === 'file') {
-    await createFile(destination, await readFile(source), 'api', false)
-  } else {
-    await createFolder(destination, 'api', false)
-    for (const child of await listDir(source)) {
-      await renamePath(child.path, `${destination}/${child.name}`)
+    const [sourceContents, destinationContents] = await Promise.all([
+      readFile(source),
+      readFile(destination),
+    ])
+    if (sourceContents !== destinationContents) {
+      throw new Error(`Copy verification failed for "${source}".`)
     }
+    return
   }
-  await remove(source, 'api', false)
+
+  const [sourceChildren, destinationChildren] = await Promise.all([
+    listDir(source),
+    listDir(destination),
+  ])
+  if (
+    sourceChildren.length !== destinationChildren.length ||
+    sourceChildren.some((child, index) =>
+      child.name !== destinationChildren[index]?.name ||
+      child.kind !== destinationChildren[index]?.kind)
+  ) {
+    throw new Error(`Copy verification failed for "${source}".`)
+  }
+  for (const child of sourceChildren) {
+    await verifyEntryTree(child.path, `${destination}/${child.name}`)
+  }
+}
+
+async function restoreEntryTree(backup: string, destination: string): Promise<void> {
+  const backupEntry = await entryAtPath(backup)
+  if (!backupEntry) throw new Error(`Recovery copy not found: ${backup}`)
+  const destinationEntry = await entryAtPath(destination)
+
+  if (backupEntry.kind === 'file') {
+    const contents = await readFile(backup)
+    if (destinationEntry?.kind === 'directory') await remove(destination, 'api', false)
+    await writeFile(destination, contents, 'api')
+    return
+  }
+
+  if (destinationEntry?.kind === 'file') await remove(destination, 'api', false)
+  if (!destinationEntry || destinationEntry.kind !== 'directory') {
+    await createFolder(destination, 'api', false)
+  }
+  for (const child of await listDir(backup)) {
+    await restoreEntryTree(child.path, `${destination}/${child.name}`)
+  }
 }
 
 export async function rename(
@@ -380,7 +509,55 @@ export async function rename(
 ): Promise<void> {
   const source = normalizePath(sourcePath)
   const destination = normalizePath(destinationPath)
+  if (!source || !destination) throw new Error('File and folder paths cannot be empty.')
   if (source === destination) return
-  await renamePath(source, destination)
+  if (destination.startsWith(`${source}/`)) {
+    throw new Error('A folder cannot be moved inside itself.')
+  }
+
+  const destinationEntry = await entryAtPath(destination)
+  if (destinationEntry) {
+    throw new Error(`A file or folder already exists at "${destination}".`)
+  }
+  const sourceEntry = await entryAtPath(source)
+  if (!sourceEntry) throw new Error(`File or folder not found: ${source}`)
+
+  if (sourceEntry.kind === 'file') {
+    await createFile(destination, await readFile(source), 'api', false)
+    await verifyEntryTree(source, destination)
+    await remove(source, 'api', false)
+  } else {
+    let removingSource = false
+    try {
+      await copyEntryTree(source, destination)
+      await verifyEntryTree(source, destination)
+      removingSource = true
+      await remove(source, 'api', false)
+    } catch (error) {
+      let rollbackError: unknown
+      try {
+        const copiedEntry = await entryAtPath(destination)
+        if (copiedEntry) {
+          if (removingSource) {
+            await restoreEntryTree(destination, source)
+            await verifyEntryTree(destination, source)
+          }
+          await remove(destination, 'api', false)
+        }
+      } catch (rollbackFailure) {
+        rollbackError = rollbackFailure
+      }
+      const message = error instanceof Error ? error.message : 'Unknown filesystem error.'
+      if (rollbackError) {
+        throw new Error(
+          `Could not rename "${source}": ${message}. Rollback also failed: ${
+            rollbackError instanceof Error ? rollbackError.message : 'unknown error'
+          }`,
+          { cause: error },
+        )
+      }
+      throw new Error(`Could not rename "${source}": ${message}`, { cause: error })
+    }
+  }
   emitChange({ type: 'rename', path: destination, previousPath: source, origin })
 }

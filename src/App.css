@@ -40,7 +40,6 @@
 .topbar-leading,
 .topbar-trailing,
 .wordmark,
-.project-switcher,
 .sync-status {
   display: flex;
   align-items: center;
@@ -59,8 +58,7 @@
   color: var(--shell-muted);
 }
 
-.icon-button:hover,
-.project-switcher:hover {
+.icon-button:hover {
   color: var(--shell-text);
 }
 
@@ -98,28 +96,15 @@
   font-weight: 450;
 }
 
-.topbar-divider,
-.statusbar-divider {
+.topbar-divider {
   height: 18px;
   width: 1px;
   background: var(--shell-border);
 }
 
-.project-switcher {
-  min-height: 36px;
-  gap: 7px;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  padding: 0 8px;
+.project-name {
   color: #c8c9d0;
-  cursor: pointer;
-  font: inherit;
-}
-
-.project-switcher svg {
-  width: 14px;
-  color: var(--shell-subtle);
+  font-size: 12px;
 }
 
 .close-project-button {
@@ -673,7 +658,7 @@
   height: 27px;
   flex: 0 0 27px;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   border-top: 1px solid var(--shell-border);
   background: #17181c;
   padding: 0 10px 0 13px;
@@ -681,36 +666,10 @@
   font-size: 10px;
 }
 
-.statusbar-left,
-.statusbar-right,
-.status-item {
+.statusbar-right {
   display: flex;
   align-items: center;
-}
-
-.statusbar-left {
-  gap: 13px;
-}
-
-.statusbar-right {
   gap: 12px;
-}
-
-.status-item {
-  gap: 5px;
-}
-
-.status-item svg {
-  width: 12px;
-  height: 12px;
-}
-
-.status-changes {
-  color: #79bf97;
-}
-
-.statusbar-divider {
-  height: 12px;
 }
 
 .status-terminal-toggle {
@@ -890,22 +849,6 @@
   font-size: 11px;
   line-height: 1.5;
   overflow-wrap: anywhere;
-}
-
-.drawer-footer {
-  display: flex;
-  height: 44px;
-  align-items: center;
-  gap: 9px;
-  margin-top: auto;
-  border-top: 1px solid var(--shell-border);
-  padding: 0 18px;
-  color: var(--shell-muted);
-  font-size: 11px;
-}
-
-.drawer-footer svg {
-  width: 14px;
 }
 
 .project-dialog-overlay {
@@ -1181,15 +1124,8 @@
     margin: 0 2px;
   }
 
-  .project-switcher {
-    min-height: 40px;
-    gap: 3px;
-    padding: 0 4px;
+  .project-name {
     font-size: 11px;
-  }
-
-  .project-switcher svg {
-    width: 12px;
   }
 
   .sync-status {
@@ -1273,13 +1209,8 @@
     font-size: 9px;
   }
 
-  .statusbar-left,
   .statusbar-right {
     gap: 8px;
-  }
-
-  .status-changes {
-    display: none;
   }
 }
 
