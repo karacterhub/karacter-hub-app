@@ -17,7 +17,7 @@ import {
   X,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
-import { Button } from '../@/components/ui/button'
+import { Button } from '@/components/ui/button'
 import AccountButton from './components/AccountButton'
 import {
   AlertDialog,
@@ -28,7 +28,7 @@ import {
   AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
-} from '../@/components/ui/alert-dialog'
+} from '@/components/ui/alert-dialog'
 import {
   Dialog,
   DialogContent,
@@ -36,7 +36,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-} from '../@/components/ui/dialog'
+} from '@/components/ui/dialog'
 import {
   Sheet,
   SheetContent,
@@ -44,7 +44,7 @@ import {
   SheetHeader,
   SheetTitle,
   SheetTrigger,
-} from '../@/components/ui/sheet'
+} from '@/components/ui/sheet'
 import { createFile, createFolder, listDir, readFile, remove, rename, writeFile } from './lib/fs'
 import { onFileSystemChange } from './lib/fs'
 import type { FileSystemChange, FileSystemEntry } from './lib/fs'

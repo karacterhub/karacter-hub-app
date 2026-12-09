@@ -1,14 +1,14 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { UserRound } from 'lucide-react'
-import { Button } from '../../@/components/ui/button'
+import { Button } from '@/components/ui/button'
 import {
   Dialog,
   DialogContent,
   DialogDescription,
   DialogHeader,
   DialogTitle,
-} from '../../@/components/ui/dialog'
+} from '@/components/ui/dialog'
 import { useAuth } from '../lib/auth'
 
 type AuthMode = 'sign-in' | 'sign-up'
